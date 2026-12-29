@@ -18,7 +18,7 @@
 //   out {type: 'error', requestId, error: string}   on any failure
 // A single {type: 'ready'} with no requestId is posted once init finishes.
 
-import init from './pkg/yamc.js';
+import init from './pkg/yamc_xs_wasm.js';
 import { createEngine } from './engine.js';
 
 let engine = null;

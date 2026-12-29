@@ -27,35 +27,37 @@
 // from one side when only one neighbour has been downloaded, so the page
 // offers the published ladder and nothing between.
 //
-// Every material belongs to one library. The same nuclide from two libraries
-// is two entries here and two directories in the wasm filesystem, and the
-// wasm's nuclide-to-directory map is pointed at a material's own library each
-// time that material is built, so two rows of the page can draw the same
-// material from different libraries on one plot.
+// The same nuclide from two libraries is two entries here and two directories
+// in the wasm filesystem, and a material is computed from its own library's,
+// so two rows of the page can draw the same material from different libraries
+// on one plot.
 //
-// The wasm caller must never ask for a reaction none of a material's nuclides
-// carry: that is a Rust panic, and a panic leaves the module unusable. Every
-// MT handed to `macroscopicCrossSection` here has first been fetched for at
-// least one nuclide of the material.
+// Heating-local (MT 901) is not in the data. The wasm builds it the way yamc's
+// own loader does, from the heating (MT 301), every reaction that makes photons,
+// and the nuclide's products.arrow and distributions.arrow, which are fetched
+// whole (0.1 to 16 MB a nuclide) the first time it is asked for.
 //
 // Nothing in this file touches the DOM or `self`, so the same code runs under
 // Node against the live origin as well as inside the worker.
 
-import { WasmMaterial, WasmSimulation, WasmConfig, element_nuclides } from './pkg/yamc.js';
+import { CrossSections, elementNuclides } from './pkg/yamc_xs_wasm.js';
 import {
   reactionRanges, energyRanges, publishedMts, planFetch, coalesce, rangeHeader, EOS,
 } from './ranges.js';
 import { LIBRARIES, DEFAULT_LIBRARY } from './libraries.js';
-import { DEFAULT_TEMPERATURE, isPublished, bareLabel } from './temperatures.js';
+import { DEFAULT_TEMPERATURE, isPublished } from './temperatures.js';
 
 export const ORIGIN = 'https://yamc-data.xsplot.com';
 /// The release `format_version`s this page can read.
-export const SUPPORTED_FORMAT_VERSIONS = Object.freeze([2]);
+export const SUPPORTED_FORMAT_VERSIONS = Object.freeze([3]);
 /// Total cross section. The macroscopic calculation always needs it, whatever
 /// reaction is asked for, so it is fetched for every nuclide up front.
 const TOTAL_MT = 1;
+const MT_HEATING = 301;
+const MT_HEATING_LOCAL = 901;
+/// The fission reactions, whose photon energy is scaled by `fission_photon.arrow`.
+const FISSION_MTS = Object.freeze([18, 19, 20, 21, 38]);
 
-const SECTIONS_WHOLE = ['version.json', 'nuclide.arrow'];
 const KNOWN_LIBRARIES = new Set(LIBRARIES.map((l) => l.id));
 
 // The naming and validation below sit outside createEngine so they can be
@@ -152,10 +154,9 @@ export function checkLibrary(library) {
 
 /// Build the engine. The wasm module must already be initialised.
 export function createEngine({ origin = ORIGIN, fetchImpl = fetch } = {}) {
-  // Owns the in-memory storage backend the wasm reads nuclear data from.
-  // Constructing it installs that backend; nothing else in the wasm API does.
-  const sim = new WasmSimulation();
-  const elementMap = element_nuclides();
+  // Owns the in-memory filesystem the wasm reads nuclear data from.
+  const yamc = new CrossSections();
+  const elementMap = new Map(Object.entries(JSON.parse(elementNuclides())));
 
   /// Per-(library, nuclide) state. Held as the in-flight promise so concurrent
   /// materials sharing a nuclide coalesce onto one download.
@@ -259,14 +260,10 @@ export function createEngine({ origin = ORIGIN, fetchImpl = fetch } = {}) {
       /// when written out. Empty while `whole` is true.
       batches: new Map(),
       inFlight: new Map(),
-      /// Bumped whenever reactions.arrow in the wasm filesystem is rewritten,
-      /// so materials built against an older copy know to rebuild.
-      fileVersion: 0,
-      /// The MTs the whole-file path found, across every temperature. While
-      /// the byte-range index is in use the answer depends on the temperature
-      /// and comes from `publishedAt` instead.
-      mts: null,
       whole: false,
+      /// The MTs heating-local is built from, as the in-flight promise that
+      /// fetches the photon data.
+      photons: null,
       wholeEnergy: false,
       schema: null,
       ranges: null,
@@ -276,8 +273,8 @@ export function createEngine({ origin = ORIGIN, fetchImpl = fetch } = {}) {
       grids: new Map(),
     };
 
-    sim.add_file(`${entry.dir}/version.json`, versionBytes);
-    sim.add_file(`${entry.dir}/nuclide.arrow`, nuclideBytes);
+    yamc.addFile(`${entry.dir}/version.json`, versionBytes);
+    yamc.addFile(`${entry.dir}/nuclide.arrow`, nuclideBytes);
 
     if (reactions && energy && !rangesStripped) {
       // Both indexes are usable, so nothing else is fetched until a
@@ -288,7 +285,7 @@ export function createEngine({ origin = ORIGIN, fetchImpl = fetch } = {}) {
       // No usable index, or an origin that ignores Range: take both files
       // whole. They carry every temperature, so nothing more is needed.
       const got = await fetchBytes(url(entry, 'energy.arrow'));
-      sim.add_file(`${entry.dir}/energy.arrow`, got.bytes);
+      yamc.addFile(`${entry.dir}/energy.arrow`, got.bytes);
       entry.wholeEnergy = true;
       await loadWholeReactions(entry);
     }
@@ -296,31 +293,22 @@ export function createEngine({ origin = ORIGIN, fetchImpl = fetch } = {}) {
   }
 
   /// Fallback for a nuclide without a usable index, or an origin that ignores
-  /// `Range`: take the whole reactions file and let the wasm say what it holds.
+  /// `Range`: take the whole reactions file.
   async function loadWholeReactions(entry) {
     const got = await fetchBytes(url(entry, 'reactions.arrow'));
-    sim.add_file(`${entry.dir}/reactions.arrow`, got.bytes);
+    yamc.addFile(`${entry.dir}/reactions.arrow`, got.bytes);
     entry.whole = true;
     entry.batches.clear();
-    entry.fileVersion++;
-    // The map must name a directory that already holds files: the wasm checks
-    // the path exists and panics otherwise. This throwaway material is what
-    // reads the MT list out.
-    WasmConfig.set_cross_sections({ [entry.name]: entry.dir });
-    const probe = new WasmMaterial();
-    probe.add_nuclide(entry.name, 1.0);
-    probe.set_density('g/cm3', 1.0);
-    try {
-      entry.mts = new Set(Array.from(probe.reaction_mts()).map(Number));
-    } finally {
-      probe.free();
-    }
   }
 
-  /// The MTs this nuclide publishes at one temperature.
+  /// The MTs this nuclide can be plotted for at one temperature: those it
+  /// publishes, and heating-local where it publishes the heating.
   function publishedAt(entry, temperature) {
-    if (entry.whole) return entry.mts;
-    return new Set(publishedMts(entry.ranges, temperature));
+    const mts = new Set(entry.whole
+      ? yamc.reactionMts(entry.dir, temperature)
+      : publishedMts(entry.ranges, temperature));
+    if (mts.has(MT_HEATING)) mts.add(MT_HEATING_LOCAL);
+    return mts;
   }
 
   /// Make sure the energy grid for `temperature` is in the wasm filesystem.
@@ -348,10 +336,9 @@ export function createEngine({ origin = ORIGIN, fetchImpl = fetch } = {}) {
     const whole = got.find((g) => g.whole);
     if (whole) {
       // The origin sent the whole file, which carries every temperature.
-      sim.add_file(`${entry.dir}/energy.arrow`, whole.bytes);
+      yamc.addFile(`${entry.dir}/energy.arrow`, whole.bytes);
       entry.wholeEnergy = true;
       entry.grids.clear();
-      entry.fileVersion++;
       return;
     }
     const bodies = got.map((g) => g.bytes);
@@ -374,8 +361,7 @@ export function createEngine({ origin = ORIGIN, fetchImpl = fetch } = {}) {
       at += p.len;
     }
     out.set(EOS, at);
-    sim.add_file(`${entry.dir}/energy.arrow`, out);
-    entry.fileVersion++;
+    yamc.addFile(`${entry.dir}/energy.arrow`, out);
   }
 
   /// Make sure the reactions file for `entry` carries every MT in `wanted`
@@ -400,6 +386,33 @@ export function createEngine({ origin = ORIGIN, fetchImpl = fetch } = {}) {
     await Promise.all(pending);
   }
 
+  /// Make sure the wasm filesystem has what heating-local needs for `entry`.
+  async function ensureHeatingLocal(entry, temperature) {
+    if (!publishedAt(entry, temperature).has(MT_HEATING)) return;
+    entry.photons ??= fetchPhotonData(entry).catch((err) => {
+      entry.photons = null;
+      throw err;
+    });
+    await ensureReactions(entry, await entry.photons, temperature);
+  }
+
+  /// Fetch a nuclide's photon data and return the MTs heating-local is built
+  /// from.
+  async function fetchPhotonData(entry) {
+    const files = ['products.arrow', 'distributions.arrow'];
+    const got = await Promise.all(files.map((file) => fetchBytes(url(entry, file))));
+    files.forEach((file, i) => yamc.addFile(`${entry.dir}/${file}`, got[i].bytes));
+    const mts = [...yamc.heatingLocalMts(entry.dir)];
+    if (mts.some((mt) => FISSION_MTS.includes(mt))) {
+      const target = url(entry, 'fission_photon.arrow');
+      const resp = await fetchImpl(target);
+      // Only some fissionable nuclides have one.
+      if (resp.ok) yamc.addFile(`${entry.dir}/fission_photon.arrow`, new Uint8Array(await resp.arrayBuffer()));
+      else if (resp.status !== 404) throw new Error(`${resp.status} ${resp.statusText} fetching ${target}`);
+    }
+    return mts;
+  }
+
   async function fetchReactions(entry, mts, temperature) {
     const { ranges } = entry;
     const byRange = new Map();
@@ -422,10 +435,9 @@ export function createEngine({ origin = ORIGIN, fetchImpl = fetch } = {}) {
       if (whole) {
         // The origin sent the whole file. Keep it: nothing else needs fetching
         // for this nuclide, and the ranged path is off for the session.
-        sim.add_file(`${entry.dir}/reactions.arrow`, whole.bytes);
+        yamc.addFile(`${entry.dir}/reactions.arrow`, whole.bytes);
         entry.whole = true;
         entry.batches.clear();
-        entry.fileVersion++;
         return;
       }
       const bodies = got.map((g) => g.bytes);
@@ -457,8 +469,7 @@ export function createEngine({ origin = ORIGIN, fetchImpl = fetch } = {}) {
       at += p.len;
     }
     out.set(EOS, at);
-    sim.add_file(`${entry.dir}/reactions.arrow`, out);
-    entry.fileVersion++;
+    yamc.addFile(`${entry.dir}/reactions.arrow`, out);
   }
 
   /// Every nuclide a material definition needs data for. Elements are expanded
@@ -494,57 +505,12 @@ export function createEngine({ origin = ORIGIN, fetchImpl = fetch } = {}) {
     const material = {
       def, library, temperature, entries,
       mts: [...mts].sort((a, b) => a - b),
-      wasm: null,
-      /// fileVersion of each nuclide when `wasm` was built.
-      builtFrom: new Map(),
     };
     materials.set(k, material);
     // The total is wanted by every calculation, so start on it now rather than
     // when the first reaction is chosen. Failures surface on that first call.
     for (const entry of entries) ensureReactions(entry, [TOTAL_MT], temperature).catch(() => {});
     return material.mts;
-  }
-
-  /// Drop the wasm object of any material built against an older copy of one
-  /// of its nuclides' files, so the next calculation reads the new one.
-  function invalidateStale() {
-    for (const material of materials.values()) {
-      if (!material.wasm) continue;
-      const stale = material.entries.some((e) => material.builtFrom.get(e.name) !== e.fileVersion);
-      if (stale) {
-        material.wasm.free();
-        material.wasm = null;
-      }
-    }
-  }
-
-  function buildMaterial(material) {
-    const { def } = material;
-    // The wasm maps a nuclide name to one directory, so point it at this
-    // material's library right before the build. Another library's material
-    // built earlier already holds its own copy of the data and is not
-    // affected; one built later re-points the map for itself. The directories
-    // exist already (the nuclides were loaded to get here), which is what
-    // keeps this call from panicking.
-    WasmConfig.set_cross_sections(Object.fromEntries(material.entries.map((e) => [e.name, e.dir])));
-    const wasm = new WasmMaterial();
-    try {
-      // `fraction_type` is per component in the wasm but per material here:
-      // the builder asks once, and a prebuilt material omits it and takes the
-      // wasm's default of atom fractions, which is what materials.json holds.
-      const fractionType = def.fraction_type ?? null;
-      for (const e of def.elements ?? []) wasm.add_element(e.name, e.fraction, fractionType);
-      for (const n of def.nuclides ?? []) wasm.add_nuclide(n.name, n.fraction, fractionType);
-      // `set_density` is what builds the underlying material, and the
-      // temperature setter only applies to a built one, so this order matters.
-      wasm.set_density(def.density.unit, def.density.value);
-      wasm.set_temperature(bareLabel(material.temperature));
-    } catch (err) {
-      wasm.free();
-      throw err;
-    }
-    material.wasm = wasm;
-    material.builtFrom = new Map(material.entries.map((e) => [e.name, e.fileVersion]));
   }
 
   /// Macroscopic cross sections of `materialId` from `library` at
@@ -555,38 +521,36 @@ export function createEngine({ origin = ORIGIN, fetchImpl = fetch } = {}) {
     const material = materials.get(key(library, materialId, temperature));
     if (!material) throw new Error(`material ${materialId} from ${library} at ${temperature} not created`);
     mts = [...new Set(mts.map(Number))];
-    const wanted = new Set([TOTAL_MT, ...mts]);
-    await Promise.all(material.entries.map((entry) => ensureReactions(entry, wanted, temperature)));
+    const heatingLocal = mts.includes(MT_HEATING_LOCAL);
+    await Promise.all(material.entries.flatMap((entry) => [
+      ensureReactions(entry, [TOTAL_MT, ...mts.filter((mt) => mt !== MT_HEATING_LOCAL)], temperature),
+      ...(heatingLocal ? [ensureHeatingLocal(entry, temperature)] : []),
+    ]));
 
-    invalidateStale();
-    if (!material.wasm) buildMaterial(material);
-
+    const definition = JSON.stringify(material.def);
     const crossSections = {};
-    let energyGrid = null;
+    let energyGrid = new Float64Array(0);
     for (const mt of mts) {
-      // Guarded, not tried: an MT no nuclide of this material carries at this
-      // temperature would panic inside the wasm and take the engine with it.
       if (!material.entries.some((e) => publishedAt(e, temperature).has(mt))) {
         throw new Error(`MT ${mt} is not available for material ${materialId} in ${library} at ${temperature}`);
       }
-      const [xs, energy] = material.wasm.macroscopicCrossSection(mt, bareLabel(temperature));
-      crossSections[mt] = xs;
-      if (!energyGrid) energyGrid = energy;
+      const curve = yamc.macroscopic(`/${library}`, definition, mt, temperature);
+      crossSections[mt] = curve.xs;
+      energyGrid = curve.energy;
+      curve.free();
     }
-    return { energyGrid: energyGrid ?? new Float64Array(0), crossSections };
+    return { energyGrid, crossSections };
   }
 
   /// Forget a material, in every library it was built for.
   ///
-  /// A custom material keeps its id when its composition is edited, and the
-  /// built wasm material behind that id would otherwise still be the old one.
+  /// A custom material keeps its id when its composition is edited, and that id
+  /// would otherwise still name the old composition.
   function forgetMaterial(materialId) {
-    for (const [key, material] of materials) {
+    for (const key of materials.keys()) {
       // `library/materialId/temperature`, so the id is the middle segment and
       // every library and temperature it was built at is dropped together.
-      if (materialIdFromKey(key) !== materialId) continue;
-      if (material.wasm) material.wasm.free();
-      materials.delete(key);
+      if (materialIdFromKey(key) === materialId) materials.delete(key);
     }
   }
 
