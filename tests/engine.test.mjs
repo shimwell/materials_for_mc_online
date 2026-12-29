@@ -38,10 +38,10 @@ test('the origin is substituted, so a test host can stand in for the real one', 
 });
 
 test('latest.json names the release, and a pointer this page cannot follow is refused', () => {
-  const latest = { schema: 'yamc-data-latest', schema_version: 1, keyword: 'endf-b8.1', release: '2026-10-12.1', format_version: 2 };
+  const latest = { schema: 'yamc-data-latest', schema_version: 1, keyword: 'endf-b8.1', release: '2026-10-12.1', format_version: 3 };
   assert.equal(releaseFromLatest(latest, 'endf-b8.1'), '2026-10-12.1');
-  assert.throws(() => releaseFromLatest({ ...latest, format_version: 3 }, 'endf-b8.1'),
-    /endf-b8.1 release 2026-10-12.1 is data format 3; this page reads format 2/);
+  assert.throws(() => releaseFromLatest({ ...latest, format_version: 2 }, 'endf-b8.1'),
+    /endf-b8.1 release 2026-10-12.1 is data format 2; this page reads format 3/);
   assert.throws(() => releaseFromLatest(latest, 'jeff-4.0'), /latest.json for jeff-4.0 is for endf-b8.1/);
   assert.throws(() => releaseFromLatest({ ...latest, release: '' }, 'endf-b8.1'), /does not name a release/);
   assert.throws(() => releaseFromLatest(null, 'endf-b8.1'), /does not name a release/);

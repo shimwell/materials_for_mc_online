@@ -141,6 +141,19 @@ await page.waitForFunction(() => document.querySelector('.reaction-select')?.opt
 step('and they stay gone after a reload',
   (await page.evaluate(() => document.querySelectorAll('.custom-chip').length)) === 0);
 
+// Heating-local is not in the data: the page builds it from the heating and the
+// photon data, which only add to it.
+const heating = {};
+for (const mt of ['301', '901']) {
+  await page.selectOption('.reaction-select', mt);
+  await page.waitForFunction((n) => document.getElementById('plot')?.data?.[0]?.name.includes(n), `MT ${mt} `, { timeout: 120000 });
+  heating[mt] = await page.evaluate(() => { const d = document.getElementById('plot').data[0]; return { name: d.name, y: [...d.y] }; });
+}
+step('heating-local is built from the heating and the photon data',
+  heating[901].y.length === heating[301].y.length && heating[901].y[0] > heating[301].y[0]
+    && heating[901].y.every((v, i) => v >= heating[301].y[i]),
+  `${heating[301].name}: ${heating[301].y[0]}, ${heating[901].name}: ${heating[901].y[0]} eV per cm at 1e-5 eV`);
+
 // Citations: the section lists every library, the plotted ones first and
 // marked, and follows a row's library when it changes.
 const citeState = () => page.evaluate(() => ({

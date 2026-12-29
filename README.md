@@ -105,6 +105,12 @@ then splices the pieces into Arrow streams for the wasm reader. Choosing a new
 reaction costs one small range request per nuclide rather than a reload, and no
 cross section data is kept in this repository.
 
+Heating-local (MT 901) is the one reaction the data does not carry: it is the
+heating (MT 301) with the energy of the photons deposited where they are made,
+so the wasm builds it from the photon data, the way yamc does when it loads a
+nuclide. Choosing it fetches the photon distributions of every nuclide in the
+material, 0.1 to 16 MB each: 40 MB for tungsten, 110 MB for a stainless steel.
+
 - `index.html`, `style.css`: the page, styled like nuclide_cross_section_plotter (dark Bootstrap theme on the xsplot.com gradient)
 - `vendor/`: Bootstrap and Plotly at pinned versions, served from this repository rather than a CDN, so opening the page contacts no third party besides the data host
 - `privacy.html`: the privacy notice linked from the page footer
@@ -119,7 +125,7 @@ cross section data is kept in this repository.
 - `custom_materials.js`: materials the user builds, with their validation and storage
 - `url_state.js`: the plot and any custom materials as a URL hash
 - `materials.json`: the material definitions the page ships with
-- `pkg/`: the wasm package built from `core`, with `CORE_COMMIT` naming the commit
+- `pkg/`: the wasm package built from yamc-and-yani, with `CORE_COMMIT` naming the commit
 
 ## Running locally
 
@@ -142,15 +148,12 @@ node tests/e2e.mjs                # drives the page against the live data
 
 ## Rebuilding the wasm
 
-From a checkout of the `core` workspace beside this repository:
+`pkg/` is built from `crates/yamc-xs-wasm` of
+[yamc-and-yani](https://github.com/fusion-neutronics/yamc-and-yani), checked
+out beside this repository:
 
 ```bash
-cd ../core/crates/yamc
-wasm-pack build --target web --features wasm
-cd -
-cp ../core/crates/yamc/pkg/{yamc.js,yamc.d.ts,yamc_bg.wasm,yamc_bg.wasm.d.ts,package.json} pkg/
-git -C ../core rev-parse HEAD > pkg/CORE_COMMIT
+(cd ../yamc-and-yani/crates/yamc-xs-wasm && wasm-pack build --target web)
+cp ../yamc-and-yani/crates/yamc-xs-wasm/pkg/yamc_xs_wasm{.js,.d.ts,_bg.wasm,_bg.wasm.d.ts} pkg/
+git -C ../yamc-and-yani rev-parse HEAD > pkg/CORE_COMMIT
 ```
-
-`wasm-opt -Oz` on `pkg/yamc_bg.wasm` trims the binary a little further if it
-is available.
